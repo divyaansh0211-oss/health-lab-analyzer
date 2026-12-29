@@ -42,10 +42,11 @@ public class HealthWebServer {
     private static Map<String, Person> database = new LinkedHashMap<>();
     private static final String DATA_FILE = "health_records.txt";
     private static final String UPLOAD_DIR = "uploads";
+    private static Connection dbConn = null;
 
-    public static void main(String[] args) throws Exception {
+     public static void main(String[] args) throws Exception {
         new File(UPLOAD_DIR).mkdirs();
-        loadFromFile();
+        initStorage();
 
         int port = Integer.parseInt(System.getenv().getOrDefault("PORT", "8080"));
 HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
@@ -65,7 +66,8 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
         System.out.println("http://localhost:8080");
         System.out.println("====================================================");
     }
-
+initStorage()
+    loadFromPostgres()
     private static String renderLabTable(String rawResult, int score) {
         if (rawResult == null || rawResult.trim().isEmpty()) return "";
         String[] rows = rawResult.split("\\r?\\n");
@@ -638,18 +640,27 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
         sendHtml(exchange, printHtml);
     }
 
-    private static void handleAddPerson(HttpExchange exchange) throws IOException {
+        private static void handleAddPerson(HttpExchange exchange) throws IOException {
         if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
             Map<String, String> params = parseForm(exchange);
             String id = params.get("id").trim();
-            database.put(id, new Person(id, params.get("name").trim(),
-                Integer.parseInt(params.get("age").trim()), params.get("blood").trim()));
-            saveToFile();
+            String name = params.get("name").trim();
+            int age = Integer.parseInt(params.get("age").trim());
+            String blood = params.get("blood").trim();
+            database.put(id, new Person(id, name, age, blood));
+            if (dbConn != null) {
+                try (PreparedStatement ps = dbConn.prepareStatement("INSERT INTO persons (id, name, age, blood_group) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, age=EXCLUDED.age, blood_group=EXCLUDED.blood_group")) {
+                    ps.setString(1, id); ps.setString(2, name); ps.setInt(3, age); ps.setString(4, blood);
+                    ps.executeUpdate();
+                } catch (SQLException e) { e.printStackTrace(); }
+            } else { saveToFile(); }
         }
         redirectHome(exchange);
     }
 
-    private static void handleAddReport(HttpExchange exchange) throws IOException {
+    }
+
+       private static void handleAddReport(HttpExchange exchange) throws IOException {
         if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
             Map<String, String> params = parseForm(exchange);
             Person p = database.get(params.get("id"));
@@ -657,27 +668,28 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
                 String savedFileName = "";
                 String origName = params.getOrDefault("fileName", "").trim();
                 String base64Data = params.getOrDefault("fileData", "").trim();
-
                 if (!origName.isEmpty() && !base64Data.isEmpty()) {
                     String safeName = System.currentTimeMillis() + "_" + origName.replaceAll("[^a-zA-Z0-9._-]", "_");
-                    byte[] fileBytes = Base64.getDecoder().decode(base64Data);
-                    Files.write(Paths.get(UPLOAD_DIR, safeName), fileBytes);
+                    Files.write(Paths.get(UPLOAD_DIR, safeName), Base64.getDecoder().decode(base64Data));
                     savedFileName = safeName;
                 }
-
                 int score = 0;
                 try { score = Integer.parseInt(params.getOrDefault("score", "0").trim()); } catch (Exception ignored) {}
-
-                p.reports.add(new HealthReport(
-                    params.getOrDefault("test", "").trim(),
-                    params.getOrDefault("result", "").trim(),
-                    params.getOrDefault("doctor", "").trim(),
-                    params.getOrDefault("phone", "").trim(),
-                    params.getOrDefault("appt", "").trim(),
-                    savedFileName,
-                    score
-                ));
-                saveToFile();
+                HealthReport rep = new HealthReport(
+                    params.getOrDefault("test", "").trim(), params.getOrDefault("result", "").trim(),
+                    params.getOrDefault("doctor", "").trim(), params.getOrDefault("phone", "").trim(),
+                    params.getOrDefault("appt", "").trim(), savedFileName, score
+                );
+                p.reports.add(rep);
+                if (dbConn != null) {
+                    try (PreparedStatement ps = dbConn.prepareStatement("INSERT INTO reports (person_id, r_date, test_name, result, doctor, doctor_phone, next_appt, file_name, file_data, health_score) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+                        ps.setString(1, p.id); ps.setString(2, rep.date); ps.setString(3, rep.testName);
+                        ps.setString(4, rep.result); ps.setString(5, rep.doctor); ps.setString(6, rep.doctorPhone);
+                        ps.setString(7, rep.nextAppointment); ps.setString(8, savedFileName);
+                        ps.setString(9, base64Data); ps.setInt(10, score);
+                        ps.executeUpdate();
+                    } catch (SQLException e) { e.printStackTrace(); }
+                } else { saveToFile(); }
             }
         }
         sendHtml(exchange, "OK");
@@ -704,16 +716,21 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
         try (OutputStream os = exchange.getResponseBody()) { os.write(bytes); }
     }
 
-    private static void handleDeletePerson(HttpExchange exchange) throws IOException {
+        private static void handleDeletePerson(HttpExchange exchange) throws IOException {
         if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
             Map<String, String> params = parseForm(exchange);
-            Person removed = database.remove(params.get("id"));
+            String id = params.get("id");
+            Person removed = database.remove(id);
             if (removed != null) {
                 for (HealthReport r : removed.reports) {
                     if (!r.fileName.isEmpty()) new File(UPLOAD_DIR, r.fileName).delete();
                 }
             }
-            saveToFile();
+            if (dbConn != null) {
+                try (PreparedStatement ps = dbConn.prepareStatement("DELETE FROM persons WHERE id = ?")) {
+                    ps.setString(1, id); ps.executeUpdate();
+                } catch (SQLException e) { e.printStackTrace(); }
+            } else { saveToFile(); }
         }
         redirectHome(exchange);
     }
@@ -726,7 +743,12 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
             if (p != null && index >= 0 && index < p.reports.size()) {
                 HealthReport r = p.reports.remove(index);
                 if (!r.fileName.isEmpty()) new File(UPLOAD_DIR, r.fileName).delete();
-                saveToFile();
+                if (dbConn != null) {
+                    try (PreparedStatement ps = dbConn.prepareStatement("DELETE FROM reports WHERE person_id = ? AND test_name = ? AND r_date = ?")) {
+                        ps.setString(1, p.id); ps.setString(2, r.testName); ps.setString(3, r.date);
+                        ps.executeUpdate();
+                    } catch (SQLException e) { e.printStackTrace(); }
+                } else { saveToFile(); }
             }
         }
         redirectHome(exchange);
