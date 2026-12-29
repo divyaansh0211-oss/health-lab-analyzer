@@ -658,7 +658,7 @@ initStorage()
         redirectHome(exchange);
     }
 
-    }
+    
 
        private static void handleAddReport(HttpExchange exchange) throws IOException {
         if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
