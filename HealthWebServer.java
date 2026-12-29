@@ -66,8 +66,54 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
         System.out.println("http://localhost:8080");
         System.out.println("====================================================");
     }
-initStorage()
-    loadFromPostgres()
+    private static void initStorage() {
+        String rawDbUrl = System.getenv("DATABASE_URL");
+        if (rawDbUrl != null && !rawDbUrl.trim().isEmpty()) {
+            try {
+                URI uri = new URI(rawDbUrl.replaceFirst("^postgres://", "postgresql://"));
+                String[] userInfo = uri.getUserInfo().split(":");
+                String jdbcUrl = "jdbc:postgresql://" + uri.getHost() + (uri.getPort() > 0 ? ":" + uri.getPort() : "") + uri.getPath() + "?sslmode=require";
+                dbConn = DriverManager.getConnection(jdbcUrl, userInfo[0], userInfo[1]);
+                try (Statement st = dbConn.createStatement()) {
+                    st.execute("CREATE TABLE IF NOT EXISTS persons (id VARCHAR(64) PRIMARY KEY, name VARCHAR(255), age INT, blood_group VARCHAR(32))");
+                    st.execute("CREATE TABLE IF NOT EXISTS reports (id SERIAL PRIMARY KEY, person_id VARCHAR(64) REFERENCES persons(id) ON DELETE CASCADE, r_date VARCHAR(32), test_name TEXT, result TEXT, doctor VARCHAR(255), doctor_phone VARCHAR(64), next_appt VARCHAR(32), file_name VARCHAR(255), file_data TEXT, health_score INT)");
+                }
+                loadFromPostgres();
+                System.out.println("Connected to Neon PostgreSQL Cloud Storage!");
+                return;
+            } catch (Exception e) {
+                System.out.println("Postgres fallback to local file: " + e.getMessage());
+                dbConn = null;
+            }
+        }
+        loadFromFile();
+    }
+
+    private static void loadFromPostgres() throws SQLException {
+        database.clear();
+        try (Statement st = dbConn.createStatement(); ResultSet rs = st.executeQuery("SELECT id, name, age, blood_group FROM persons")) {
+            while (rs.next()) {
+                String id = rs.getString("id");
+                database.put(id, new Person(id, rs.getString("name"), rs.getInt("age"), rs.getString("blood_group")));
+            }
+        }
+        try (Statement st = dbConn.createStatement(); ResultSet rs = st.executeQuery("SELECT * FROM reports ORDER BY id ASC")) {
+            while (rs.next()) {
+                Person p = database.get(rs.getString("person_id"));
+                if (p != null) {
+                    String fName = rs.getString("file_name");
+                    String fData = rs.getString("file_data");
+                    if (fName != null && !fName.isEmpty() && fData != null && !fData.isEmpty()) {
+                        try { Files.write(Paths.get(UPLOAD_DIR, fName), Base64.getDecoder().decode(fData)); } catch (Exception ignored) {}
+                    }
+                    HealthReport r = new HealthReport(rs.getString("test_name"), rs.getString("result"), rs.getString("doctor"), rs.getString("doctor_phone"), rs.getString("next_appt"), fName == null ? "" : fName, rs.getInt("health_score"));
+                    r.date = rs.getString("r_date");
+                    p.reports.add(r);
+                }
+            }
+        }
+    }
+
     private static String renderLabTable(String rawResult, int score) {
         if (rawResult == null || rawResult.trim().isEmpty()) return "";
         String[] rows = rawResult.split("\\r?\\n");
