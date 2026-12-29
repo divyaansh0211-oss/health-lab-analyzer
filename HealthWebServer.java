@@ -40,7 +40,6 @@ public class HealthWebServer {
             this.bloodGroup = bloodGroup;
             this.ownerId = ownerId;
         }
-    }
 
     }
 
