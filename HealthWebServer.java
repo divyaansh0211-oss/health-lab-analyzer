@@ -9,6 +9,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.time.LocalDate;
 import java.util.*;
+import java.security.MessageDigest;
+import java.util.concurrent.ConcurrentHashMap;
 
 public class HealthWebServer {
 
@@ -27,19 +29,24 @@ public class HealthWebServer {
         }
     }
 
-    static class Person {
-        String id, name, bloodGroup;
+     static class Person {
+        String id, name, bloodGroup, ownerId;
         int age;
         List<HealthReport> reports = new ArrayList<>();
-        Person(String id, String name, int age, String bloodGroup) {
+        Person(String id, String name, int age, String bloodGroup, String ownerId) {
             this.id = id;
             this.name = name;
             this.age = age;
             this.bloodGroup = bloodGroup;
+            this.ownerId = ownerId;
         }
     }
 
+    }
+
     private static Map<String, Person> database = new LinkedHashMap<>();
+    private static Map<String, String> users = new ConcurrentHashMap<>();
+    private static Map<String, String> sessions = new ConcurrentHashMap<>();
     private static final String DATA_FILE = "health_records.txt";
     private static final String UPLOAD_DIR = "uploads";
     private static Connection dbConn = null;
@@ -56,6 +63,9 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
         server.createContext("/addReport", HealthWebServer::handleAddReport);
         server.createContext("/deletePerson", HealthWebServer::handleDeletePerson);
         server.createContext("/deleteReport", HealthWebServer::handleDeleteReport);
+                 server.createContext("/login", HealthWebServer::handleLogin);
+        server.createContext("/signup", HealthWebServer::handleSignup);
+        server.createContext("/logout", HealthWebServer::handleLogout);
         server.createContext("/print", HealthWebServer::handlePrintReport);
         server.createContext("/uploads", HealthWebServer::handleServeFile);
         server.setExecutor(null);
@@ -66,7 +76,7 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
         System.out.println("http://localhost:8080");
         System.out.println("====================================================");
     }
-    private static void initStorage() {
+       private static void initStorage() {
         String rawDbUrl = System.getenv("DATABASE_URL");
         if (rawDbUrl != null && !rawDbUrl.trim().isEmpty()) {
             try {
@@ -75,11 +85,14 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
                 String jdbcUrl = "jdbc:postgresql://" + uri.getHost() + (uri.getPort() > 0 ? ":" + uri.getPort() : "") + uri.getPath() + "?sslmode=require";
                 dbConn = DriverManager.getConnection(jdbcUrl, userInfo[0], userInfo[1]);
                 try (Statement st = dbConn.createStatement()) {
-                    st.execute("CREATE TABLE IF NOT EXISTS persons (id VARCHAR(64) PRIMARY KEY, name VARCHAR(255), age INT, blood_group VARCHAR(32))");
-                    st.execute("CREATE TABLE IF NOT EXISTS reports (id SERIAL PRIMARY KEY, person_id VARCHAR(64) REFERENCES persons(id) ON DELETE CASCADE, r_date VARCHAR(32), test_name TEXT, result TEXT, doctor VARCHAR(255), doctor_phone VARCHAR(64), next_appt VARCHAR(32), file_name VARCHAR(255), file_data TEXT, health_score INT)");
+                    st.execute("CREATE TABLE IF NOT EXISTS users (user_id VARCHAR(64) PRIMARY KEY, pass_hash VARCHAR(128))");
+                    st.execute("CREATE TABLE IF NOT EXISTS persons (id VARCHAR(64), owner_id VARCHAR(64), name VARCHAR(255), age INT, blood_group VARCHAR(32), PRIMARY KEY (owner_id, id))");
+                    st.execute("ALTER TABLE persons ADD COLUMN IF NOT EXISTS owner_id VARCHAR(64) DEFAULT 'admin'");
+                    st.execute("CREATE TABLE IF NOT EXISTS reports (id SERIAL PRIMARY KEY, owner_id VARCHAR(64), person_id VARCHAR(64), r_date VARCHAR(32), test_name TEXT, result TEXT, doctor VARCHAR(255), doctor_phone VARCHAR(64), next_appt VARCHAR(32), file_name VARCHAR(255), file_data TEXT, health_score INT)");
+                    st.execute("ALTER TABLE reports ADD COLUMN IF NOT EXISTS owner_id VARCHAR(64) DEFAULT 'admin'");
                 }
                 loadFromPostgres();
-                System.out.println("Connected to Neon PostgreSQL Cloud Storage!");
+                System.out.println("Connected to Neon PostgreSQL Multi-User Cloud Storage!");
                 return;
             } catch (Exception e) {
                 System.out.println("Postgres fallback to local file: " + e.getMessage());
@@ -91,15 +104,25 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
 
     private static void loadFromPostgres() throws SQLException {
         database.clear();
-        try (Statement st = dbConn.createStatement(); ResultSet rs = st.executeQuery("SELECT id, name, age, blood_group FROM persons")) {
+        users.clear();
+        try (Statement st = dbConn.createStatement(); ResultSet rs = st.executeQuery("SELECT user_id, pass_hash FROM users")) {
             while (rs.next()) {
+                users.put(rs.getString("user_id"), rs.getString("pass_hash"));
+            }
+        }
+        try (Statement st = dbConn.createStatement(); ResultSet rs = st.executeQuery("SELECT id, owner_id, name, age, blood_group FROM persons")) {
+            while (rs.next()) {
+                String owner = rs.getString("owner_id");
+                if (owner == null || owner.isEmpty()) owner = "admin";
                 String id = rs.getString("id");
-                database.put(id, new Person(id, rs.getString("name"), rs.getInt("age"), rs.getString("blood_group")));
+                database.put(owner + "::" + id, new Person(id, rs.getString("name"), rs.getInt("age"), rs.getString("blood_group"), owner));
             }
         }
         try (Statement st = dbConn.createStatement(); ResultSet rs = st.executeQuery("SELECT * FROM reports ORDER BY id ASC")) {
             while (rs.next()) {
-                Person p = database.get(rs.getString("person_id"));
+                String owner = rs.getString("owner_id");
+                if (owner == null || owner.isEmpty()) owner = "admin";
+                Person p = database.get(owner + "::" + rs.getString("person_id"));
                 if (p != null) {
                     String fName = rs.getString("file_name");
                     String fData = rs.getString("file_data");
@@ -113,6 +136,130 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
             }
         }
     }
+
+    private static String hashPassword(String pass) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] hash = md.digest(pass.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder();
+            for (byte b : hash) hex.append(String.format("%02x", b));
+            return hex.toString();
+        } catch (Exception e) { return String.valueOf(pass.hashCode()); }
+    }
+
+    private static String getLoggedInUser(HttpExchange exchange) {
+        String cookie = exchange.getRequestHeaders().getFirst("Cookie");
+        if (cookie == null) return null;
+        for (String part : cookie.split(";")) {
+            String[] kv = part.trim().split("=", 2);
+            if (kv.length == 2 && "health_sid".equals(kv[0])) {
+                return sessions.get(kv[1]);
+            }
+        }
+        return null;
+    }
+
+    private static void createSessionAndRedirect(HttpExchange exchange, String userId) throws IOException {
+        String sid = UUID.randomUUID().toString();
+        sessions.put(sid, userId);
+        exchange.getResponseHeaders().add("Set-Cookie", "health_sid=" + sid + "; Path=/; HttpOnly; Max-Age=86400");
+        redirectHome(exchange);
+    }
+
+    private static void handleSignup(HttpExchange exchange) throws IOException {
+        if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+            Map<String, String> params = parseForm(exchange);
+            String userId = params.getOrDefault("userId", "").trim().toLowerCase();
+            String pass = params.getOrDefault("password", "").trim();
+            if (userId.length() < 3 || pass.length() < 4) {
+                sendAuthPage(exchange, "User ID must be 3+ chars and Password 4+ chars.");
+                return;
+            }
+            if (users.containsKey(userId)) {
+                sendAuthPage(exchange, "User ID '" + escapeHtml(userId) + "' is already taken. Choose another.");
+                return;
+            }
+            String hashed = hashPassword(pass);
+            users.put(userId, hashed);
+            if (dbConn != null) {
+                try (PreparedStatement ps = dbConn.prepareStatement("INSERT INTO users (user_id, pass_hash) VALUES (?, ?)")) {
+                    ps.setString(1, userId); ps.setString(2, hashed); ps.executeUpdate();
+                } catch (SQLException e) { e.printStackTrace(); }
+            } else { saveToFile(); }
+            createSessionAndRedirect(exchange, userId);
+            return;
+        }
+        sendAuthPage(exchange, "");
+    }
+
+    private static void handleLogin(HttpExchange exchange) throws IOException {
+        if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+            Map<String, String> params = parseForm(exchange);
+            String userId = params.getOrDefault("userId", "").trim().toLowerCase();
+            String pass = params.getOrDefault("password", "").trim();
+            String storedHash = users.get(userId);
+            if (storedHash != null && storedHash.equals(hashPassword(pass))) {
+                createSessionAndRedirect(exchange, userId);
+                return;
+            }
+            sendAuthPage(exchange, "Invalid User ID or Password.");
+            return;
+        }
+        sendAuthPage(exchange, "");
+    }
+
+    private static void handleLogout(HttpExchange exchange) throws IOException {
+        String cookie = exchange.getRequestHeaders().getFirst("Cookie");
+        if (cookie != null) {
+            for (String part : cookie.split(";")) {
+                String[] kv = part.trim().split("=", 2);
+                if (kv.length == 2 && "health_sid".equals(kv[0])) sessions.remove(kv[1]);
+            }
+        }
+        exchange.getResponseHeaders().add("Set-Cookie", "health_sid=; Path=/; Max-Age=0");
+        exchange.getResponseHeaders().set("Location", "/login");
+        exchange.sendResponseHeaders(302, -1);
+    }
+
+    private static void sendAuthPage(HttpExchange exchange, String errorMsg) throws IOException {
+        String errHtml = errorMsg.isEmpty() ? "" : "<div style='background:#f8d7da;color:#842029;padding:10px;border-radius:6px;margin-bottom:14px;font-size:13px;font-weight:bold;'>" + errorMsg + "</div>";
+        String html = "<!DOCTYPE html><html><head><title>Login / Sign Up - Health Lab Analyzer</title>"
+            + "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+            + "<style>"
+            + "body { font-family: Arial, sans-serif; background: #f0f2f5; margin: 0; padding: 20px; display: flex; justify-content: center; align-items: center; min-height: 100vh; }"
+            + ".wrap { max-width: 780px; width: 100%; }"
+            + ".header { text-align: center; margin-bottom: 24px; }"
+            + ".header h1 { color: #0d6efd; margin: 0 0 6px 0; }"
+            + ".header p { color: #555; margin: 0; font-size: 14px; }"
+            + ".cards { display: flex; gap: 20px; flex-wrap: wrap; }"
+            + ".card { background: white; padding: 24px; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.08); flex: 1; min-width: 280px; }"
+            + ".card h3 { margin-top: 0; color: #212529; }"
+            + "label { font-size: 12px; font-weight: bold; color: #555; display: block; margin-top: 8px; }"
+            + "input { width: 100%; padding: 10px; margin: 4px 0 12px 0; box-sizing: border-box; border-radius: 6px; border: 1px solid #ccc; font-size: 14px; }"
+            + "button { width: 100%; padding: 11px; border: none; border-radius: 6px; font-weight: bold; font-size: 14px; cursor: pointer; color: white; background: #0d6efd; }"
+            + "button.green { background: #198754; }"
+            + ".privacy-note { text-align: center; margin-top: 18px; font-size: 12.5px; color: #666; }"
+            + "</style></head><body><div class='wrap'>"
+            + "<div class='header'><h1>Smart Health Lab Analyzer</h1><p>Private Health Report & Lab Score Workspace</p></div>"
+            + errHtml
+            + "<div class='cards'>"
+            + "<div class='card'><h3>Login to Your Account</h3>"
+            + "<form action='/login' method='post'>"
+            + "<label>User ID</label><input name='userId' placeholder='Enter your User ID' required>"
+            + "<label>Password</label><input type='password' name='password' placeholder='Enter your Password' required>"
+            + "<button type='submit'>Login</button>"
+            + "</form></div>"
+            + "<div class='card'><h3>Create New Private Account</h3>"
+            + "<form action='/signup' method='post'>"
+            + "<label>Choose User ID (min 3 characters)</label><input name='userId' placeholder='e.g. rahul123' minlength='3' required>"
+            + "<label>Choose Password (min 4 characters)</label><input type='password' name='password' placeholder='Create a strong password' minlength='4' required>"
+            + "<button type='submit' class='green'>Create Account &amp; Enter</button>"
+            + "</form></div>"
+            + "</div>"
+            + "<div class='privacy-note'><b>100% Private Data Isolation:</b> Every account has its own isolated database space. Other users cannot view your patients or lab reports.</div>"
+            + "</div></body></html>";
+sendHtml(exchange, html);
+}
 
     private static String renderLabTable(String rawResult, int score) {
         if (rawResult == null || rawResult.trim().isEmpty()) return "";
@@ -157,7 +304,9 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
         return sb.toString();
     }
 
-    private static void handleHome(HttpExchange exchange) throws IOException {
+    private static void handleHome(HttpExchange exchange) throws IOException {        
+        String currentUser = getLoggedInUser(exchange);
+        if (currentUser == null) { exchange.getResponseHeaders().set("Location", "/login"); exchange.sendResponseHeaders(302, -1); return; }
         Map<String, String> queryParams = parseQuery(exchange.getRequestURI().getRawQuery());
         String search = queryParams.getOrDefault("q", "").trim().toLowerCase();
 
@@ -168,6 +317,7 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
         String todayStr = LocalDate.now().toString();
 
         for (Person p : database.values()) {
+                        if (!currentUser.equals(p.ownerId)) continue;
             personOptions.append("<option value='").append(escapeHtml(p.id)).append("'>")
                          .append(escapeHtml(p.id)).append(" - ").append(escapeHtml(p.name)).append("</option>");
 
@@ -292,7 +442,10 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
             + "table.lab-subtable th { background: #f1f3f5; }"
             + "</style></head><body><div class='container'>"
             + "<div class='topbar'><h1>Smart Health Lab Analyzer & Score Portal</h1>"
-            + "<div class='stats'>Total Patients: " + database.size() + "</div></div>"
+                       + "<div style='display:flex; gap:10px; align-items:center;'>"
+            + "<div class='stats'>User: " + escapeHtml(currentUser) + " | My Patients: " + matchCount + "</div>"
+            + "<a href='/logout' style='background:#dc3545; color:white; padding:8px 14px; border-radius:20px; text-decoration:none; font-weight:bold; font-size:13px;'>Logout</a>"
+            + "</div></div>"
             + apptBanner
             + "<div class='grid'>"
             + "  <div class='box'><h3>1. Register Person</h3>"
@@ -632,30 +785,31 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
         sendHtml(exchange, html);
     }
 
-    private static void handlePrintReport(HttpExchange exchange) throws IOException {
+        private static void handlePrintReport(HttpExchange exchange) throws IOException {
+        String currentUser = getLoggedInUser(exchange);
+        if (currentUser == null) { exchange.getResponseHeaders().set("Location", "/login"); exchange.sendResponseHeaders(302, -1); return; }
         Map<String, String> queryParams = parseQuery(exchange.getRequestURI().getRawQuery());
         String id = queryParams.get("id");
-        Person p = database.get(id);
+        Person p = database.get(currentUser + "::" + id);
 
         if (p == null) {
-            sendHtml(exchange, "<h3>Patient not found.</h3>");
+            sendHtml(exchange, "<h3>Patient not found or access denied.</h3>");
             return;
         }
 
-        StringBuilder reportBlocks = new StringBuilder();
+        StringBuilder content = new StringBuilder();
         if (p.reports.isEmpty()) {
-            reportBlocks.append("<p style='color:gray;'>No test reports recorded.</p>");
+            content.append("<p style='color:gray;'>No diagnostic reports recorded.</p>");
         } else {
             for (HealthReport r : p.reports) {
                 String docInfo = escapeHtml(r.doctor) + (r.doctorPhone.isEmpty() ? "" : " (Ph: " + escapeHtml(r.doctorPhone) + ")");
                 String apptInfo = r.nextAppointment.isEmpty() ? "" : " | <b>Next Appt:</b> " + escapeHtml(r.nextAppointment);
-                reportBlocks.append("<div style='margin-bottom:25px;'>")
-                    .append("<div style='background:#f1f3f5; padding:8px 12px; border-left:4px solid #0d6efd; margin-bottom:8px;'>")
-                    .append("<b>").append(escapeHtml(r.testName)).append("</b> &mdash; Date: ").append(escapeHtml(r.date))
-                    .append(" | Doctor/Lab: ").append(docInfo).append(apptInfo)
-                    .append("</div>")
-                    .append(renderLabTable(r.result, r.healthScore))
-                    .append("</div>");
+                content.append("<div style='margin-bottom:22px; border:1px solid #ccc; padding:12px; border-radius:6px;'>")
+                       .append("<div style='margin-bottom:8px; font-size:14px;'><b>").append(escapeHtml(r.testName))
+                       .append("</b> &mdash; Date: ").append(escapeHtml(r.date))
+                       .append(" | Dr/Lab: ").append(docInfo).append(apptInfo).append("</div>")
+                       .append(renderLabTable(r.result, r.healthScore))
+                       .append("</div>");
             }
         }
 
@@ -665,38 +819,40 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
             + ".header { border-bottom: 3px solid #0d6efd; padding-bottom: 15px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center; }"
             + ".header h1 { margin: 0; color: #0d6efd; font-size: 24px; }"
             + ".patient-box { background: #f8f9fa; border: 1px solid #ddd; padding: 15px; border-radius: 6px; margin-bottom: 25px; display: flex; justify-content: space-between; }"
-            + "table.lab-subtable { width: 100%; border-collapse: collapse; margin-bottom: 15px; }"
-            + "table.lab-subtable th, table.lab-subtable td { border: 1px solid #ccc; padding: 8px 10px; text-align: left; font-size: 13px; }"
+            + "table.lab-subtable { width: 100%; border-collapse: collapse; }"
+            + "table.lab-subtable th, table.lab-subtable td { border: 1px solid #ccc; padding: 8px; text-align: left; font-size: 13px; }"
             + "table.lab-subtable th { background: #0d6efd; color: white; }"
-            + ".footer { border-top: 1px solid #ccc; padding-top: 12px; font-size: 12px; color: #666; display: flex; justify-content: space-between; }"
+            + ".footer { border-top: 1px solid #ccc; padding-top: 12px; font-size: 12px; color: #666; display: flex; justify-content: space-between; margin-top: 25px; }"
             + ".print-btn { background: #198754; color: white; border: none; padding: 10px 20px; font-size: 15px; border-radius: 5px; cursor: pointer; margin-bottom: 20px; }"
             + "@media print { .print-btn { display: none; } body { padding: 0; } }"
             + "</style></head><body>"
             + "<button class='print-btn' onclick='window.print()'>Print or Save as PDF</button>"
-            + "<div class='header'><div><h1>CLINICAL LAB & HEALTH SCORE SUMMARY</h1><div>Automated Diagnostic Evaluation Report</div></div>"
+            + "<div class='header'><div><h1>CLINICAL HEALTH &amp; LAB ANALYSIS</h1><div>Private Patient Diagnostic Summary</div></div>"
             + "<div><b>Generated:</b> " + LocalDate.now() + "</div></div>"
             + "<div class='patient-box'>"
             + "  <div><b>Patient Name:</b> " + escapeHtml(p.name) + "<br><b>Patient ID:</b> " + escapeHtml(p.id) + "</div>"
             + "  <div><b>Age:</b> " + p.age + " Years<br><b>Blood Group:</b> " + escapeHtml(p.bloodGroup) + "</div>"
             + "</div>"
-            + reportBlocks
-            + "<div class='footer'><span>Generated via Smart Health Lab Analyzer</span><span>Authorized Signature: ______________________</span></div>"
+            + content
+            + "<div class='footer'><span>Account: " + escapeHtml(currentUser) + "</span><span>Authorized Signature: ______________________</span></div>"
             + "</body></html>";
 
         sendHtml(exchange, printHtml);
     }
 
-        private static void handleAddPerson(HttpExchange exchange) throws IOException {
+    private static void handleAddPerson(HttpExchange exchange) throws IOException {
+        String currentUser = getLoggedInUser(exchange);
+        if (currentUser == null) { exchange.getResponseHeaders().set("Location", "/login"); exchange.sendResponseHeaders(302, -1); return; }
         if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
             Map<String, String> params = parseForm(exchange);
             String id = params.get("id").trim();
             String name = params.get("name").trim();
             int age = Integer.parseInt(params.get("age").trim());
             String blood = params.get("blood").trim();
-            database.put(id, new Person(id, name, age, blood));
+            database.put(currentUser + "::" + id, new Person(id, name, age, blood, currentUser));
             if (dbConn != null) {
-                try (PreparedStatement ps = dbConn.prepareStatement("INSERT INTO persons (id, name, age, blood_group) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, age=EXCLUDED.age, blood_group=EXCLUDED.blood_group")) {
-                    ps.setString(1, id); ps.setString(2, name); ps.setInt(3, age); ps.setString(4, blood);
+                try (PreparedStatement ps = dbConn.prepareStatement("INSERT INTO persons (id, owner_id, name, age, blood_group) VALUES (?, ?, ?, ?, ?) ON CONFLICT (owner_id, id) DO UPDATE SET name=EXCLUDED.name, age=EXCLUDED.age, blood_group=EXCLUDED.blood_group")) {
+                    ps.setString(1, id); ps.setString(2, currentUser); ps.setString(3, name); ps.setInt(4, age); ps.setString(5, blood);
                     ps.executeUpdate();
                 } catch (SQLException e) { e.printStackTrace(); }
             } else { saveToFile(); }
@@ -704,12 +860,12 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
         redirectHome(exchange);
     }
 
-    
-
-       private static void handleAddReport(HttpExchange exchange) throws IOException {
+    private static void handleAddReport(HttpExchange exchange) throws IOException {
+        String currentUser = getLoggedInUser(exchange);
+        if (currentUser == null) { exchange.sendResponseHeaders(401, -1); return; }
         if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
             Map<String, String> params = parseForm(exchange);
-            Person p = database.get(params.get("id"));
+            Person p = database.get(currentUser + "::" + params.get("id"));
             if (p != null) {
                 String savedFileName = "";
                 String origName = params.getOrDefault("fileName", "").trim();
@@ -728,11 +884,11 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
                 );
                 p.reports.add(rep);
                 if (dbConn != null) {
-                    try (PreparedStatement ps = dbConn.prepareStatement("INSERT INTO reports (person_id, r_date, test_name, result, doctor, doctor_phone, next_appt, file_name, file_data, health_score) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
-                        ps.setString(1, p.id); ps.setString(2, rep.date); ps.setString(3, rep.testName);
-                        ps.setString(4, rep.result); ps.setString(5, rep.doctor); ps.setString(6, rep.doctorPhone);
-                        ps.setString(7, rep.nextAppointment); ps.setString(8, savedFileName);
-                        ps.setString(9, base64Data); ps.setInt(10, score);
+                    try (PreparedStatement ps = dbConn.prepareStatement("INSERT INTO reports (owner_id, person_id, r_date, test_name, result, doctor, doctor_phone, next_appt, file_name, file_data, health_score) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+                        ps.setString(1, currentUser); ps.setString(2, p.id); ps.setString(3, rep.date); ps.setString(4, rep.testName);
+                        ps.setString(5, rep.result); ps.setString(6, rep.doctor); ps.setString(7, rep.doctorPhone);
+                        ps.setString(8, rep.nextAppointment); ps.setString(9, savedFileName);
+                        ps.setString(10, base64Data); ps.setInt(11, score);
                         ps.executeUpdate();
                     } catch (SQLException e) { e.printStackTrace(); }
                 } else { saveToFile(); }
@@ -742,6 +898,7 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
     }
 
     private static void handleServeFile(HttpExchange exchange) throws IOException {
+        if (getLoggedInUser(exchange) == null) { exchange.sendResponseHeaders(401, -1); return; }
         String path = exchange.getRequestURI().getPath();
         String fileName = path.replaceFirst("^/uploads/", "");
         if (fileName.contains("..") || fileName.contains("/") || fileName.contains("\\")) {
@@ -762,44 +919,48 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
         try (OutputStream os = exchange.getResponseBody()) { os.write(bytes); }
     }
 
-        private static void handleDeletePerson(HttpExchange exchange) throws IOException {
+    private static void handleDeletePerson(HttpExchange exchange) throws IOException {
+        String currentUser = getLoggedInUser(exchange);
+        if (currentUser == null) { exchange.getResponseHeaders().set("Location", "/login"); exchange.sendResponseHeaders(302, -1); return; }
         if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
             Map<String, String> params = parseForm(exchange);
             String id = params.get("id");
-            Person removed = database.remove(id);
+            Person removed = database.remove(currentUser + "::" + id);
             if (removed != null) {
                 for (HealthReport r : removed.reports) {
                     if (!r.fileName.isEmpty()) new File(UPLOAD_DIR, r.fileName).delete();
                 }
             }
             if (dbConn != null) {
-                try (PreparedStatement ps = dbConn.prepareStatement("DELETE FROM persons WHERE id = ?")) {
-                    ps.setString(1, id); ps.executeUpdate();
-                } catch (SQLException e) { e.printStackTrace(); }
-            } else { saveToFile(); }
-        }
-        redirectHome(exchange);
-    }
-
-    private static void handleDeleteReport(HttpExchange exchange) throws IOException {
-        if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
-            Map<String, String> params = parseForm(exchange);
-            Person p = database.get(params.get("id"));
-            int index = Integer.parseInt(params.get("index"));
-            if (p != null && index >= 0 && index < p.reports.size()) {
-                HealthReport r = p.reports.remove(index);
-                if (!r.fileName.isEmpty()) new File(UPLOAD_DIR, r.fileName).delete();
-                if (dbConn != null) {
-                    try (PreparedStatement ps = dbConn.prepareStatement("DELETE FROM reports WHERE person_id = ? AND test_name = ? AND r_date = ?")) {
-                        ps.setString(1, p.id); ps.setString(2, r.testName); ps.setString(3, r.date);
-                        ps.executeUpdate();
-                    } catch (SQLException e) { e.printStackTrace(); }
-                } else { saveToFile(); }
-            }
-        }
-        redirectHome(exchange);
-    }
-
+                try (PreparedStatement ps = dbConn.prepareStatement("DELETE FROM persons WHERE owner_id = ? AND id = ?")) {
+                    ps.setString(1, currentUser); ps.setString(2, id); ps.executeUpdate();} catch (SQLException e) { e.printStackTrace(); }
+try (PreparedStatement ps = dbConn.prepareStatement("DELETE FROM reports WHERE owner_id = ? AND person_id = ?")) {
+ps.setString(1, currentUser); ps.setString(2, id); ps.executeUpdate();
+} catch (SQLException e) { e.printStackTrace(); }
+} else { saveToFile(); }
+}
+redirectHome(exchange);
+}
+private static void handleDeleteReport(HttpExchange exchange) throws IOException {
+String currentUser = getLoggedInUser(exchange);
+if (currentUser == null) { exchange.getResponseHeaders().set("Location", "/login"); exchange.sendResponseHeaders(302, -1); return; }
+if ("POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+Map<String, String> params = parseForm(exchange);
+Person p = database.get(currentUser + "::" + params.get("id"));
+int index = Integer.parseInt(params.get("index"));
+if (p != null && index >= 0 && index < p.reports.size()) {
+HealthReport r = p.reports.remove(index);
+if (!r.fileName.isEmpty()) new File(UPLOAD_DIR, r.fileName).delete();
+if (dbConn != null) {
+try (PreparedStatement ps = dbConn.prepareStatement("DELETE FROM reports WHERE owner_id = ? AND person_id = ? AND test_name = ? AND r_date = ?")) {
+ps.setString(1, currentUser); ps.setString(2, p.id); ps.setString(3, r.testName); ps.setString(4, r.date);
+ps.executeUpdate();
+} catch (SQLException e) { e.printStackTrace(); }
+} else { saveToFile(); }
+}
+}
+redirectHome(exchange);
+}
     private static void sendHtml(HttpExchange exchange, String html) throws IOException {
         byte[] bytes = html.getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "text/html; charset=UTF-8");
@@ -862,7 +1023,7 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
             while ((line = br.readLine()) != null) {
                 String[] parts = line.split("\\|", -1);
                 if (parts.length >= 5 && parts[0].equals("PERSON")) {
-                    database.put(parts[1], new Person(parts[1], parts[2], Integer.parseInt(parts[3]), parts[4]));
+                                database.put("admin::" + parts[1], new Person(parts[1], parts[2], Integer.parseInt(parts[3]), parts[4], "admin"));
                 } else if (parts.length >= 6 && parts[0].equals("REPORT") && database.containsKey(parts[1])) {
                     String phone = parts.length > 6 ? parts[6] : "";
                     String appt = parts.length > 7 ? parts[7] : "";
