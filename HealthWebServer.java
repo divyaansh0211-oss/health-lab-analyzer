@@ -52,6 +52,29 @@ public class HealthWebServer {
 
      public static void main(String[] args) throws Exception {
         new File(UPLOAD_DIR).mkdirs();
+             private static void handleManifest(HttpExchange exchange) throws IOException {
+        String json = "{\"name\":\"Smart Health Lab Analyzer\",\"short_name\":\"Health Analyzer\",\"description\":\"AI-assisted blood test PDF analyzer and Auto Health Score portal.\",\"start_url\":\"/\",\"display\":\"standalone\",\"background_color\":\"#f0f2f5\",\"theme_color\":\"#0d6efd\",\"icons\":[{\"src\":\"/icon.svg\",\"sizes\":\"512x512\",\"type\":\"image/svg+xml\",\"purpose\":\"any maskable\"}]}";
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/manifest+json; charset=UTF-8");
+        exchange.sendResponseHeaders(200, bytes.length);
+        try (OutputStream os = exchange.getResponseBody()) { os.write(bytes); }
+    }
+
+    private static void handleServiceWorker(HttpExchange exchange) throws IOException {
+        String js = "self.addEventListener('install', e => self.skipWaiting()); self.addEventListener('fetch', e => e.respondWith(fetch(e.request)));";
+        byte[] bytes = js.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "application/javascript; charset=UTF-8");
+        exchange.sendResponseHeaders(200, bytes.length);
+        try (OutputStream os = exchange.getResponseBody()) { os.write(bytes); }
+    }
+
+    private static void handleIcon(HttpExchange exchange) throws IOException {
+        String svg = "<svg xmlns='http://w3.org' viewBox='0 0 512 512'><rect width='512' height='512' rx='100' fill='#0d6efd'/><path d='M226 112h60v114h114v60H286v114h-60V286H112v-60h114z' fill='white'/></svg>";
+        byte[] bytes = svg.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", "image/svg+xml");
+        exchange.sendResponseHeaders(200, bytes.length);
+        try (OutputStream os = exchange.getResponseBody()) { os.write(bytes); }
+    }
         initStorage();
 
         int port = Integer.parseInt(System.getenv().getOrDefault("PORT", "8080"));
@@ -65,6 +88,9 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
                  server.createContext("/login", HealthWebServer::handleLogin);
         server.createContext("/signup", HealthWebServer::handleSignup);
         server.createContext("/logout", HealthWebServer::handleLogout);
+                 server.createContext("/manifest.json", HealthWebServer::handleManifest);
+        server.createContext("/sw.js", HealthWebServer::handleServiceWorker);
+        server.createContext("/icon.svg", HealthWebServer::handleIcon);
         server.createContext("/print", HealthWebServer::handlePrintReport);
         server.createContext("/uploads", HealthWebServer::handleServeFile);
         server.setExecutor(null);
@@ -224,6 +250,7 @@ HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
         String errHtml = errorMsg.isEmpty() ? "" : "<div style='background:#f8d7da;color:#842029;padding:10px;border-radius:6px;margin-bottom:14px;font-size:13px;font-weight:bold;'>" + errorMsg + "</div>";
         String html = "<!DOCTYPE html><html><head><title>Login / Sign Up - Health Lab Analyzer</title>"
             + "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+                     + "<link rel='manifest' href='/manifest.json'><script>if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js');}</script>"
             + "<style>"
             + "body { font-family: Arial, sans-serif; background: #f0f2f5; margin: 0; padding: 20px; display: flex; justify-content: center; align-items: center; min-height: 100vh; }"
             + ".wrap { max-width: 780px; width: 100%; }"
@@ -393,6 +420,7 @@ sendHtml(exchange, html);
                 : "<div class='appt-box'><h3>Upcoming Appointments</h3>" + appointmentsHtml + "</div>";
 
         String html = "<!DOCTYPE html><html><head><title>Smart Health Lab Analyzer</title>"
+                     + "<link rel='manifest' href='/manifest.json'><script>if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js');}</script>"
             + "<script src='https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js'></script>"
             + "<script src='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js'></script>"
             + "<style>"
